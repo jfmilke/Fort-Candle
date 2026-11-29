@@ -6,6 +6,7 @@
 #include <typed-geometry/tg.hh>
 #include <unordered_map>
 #include "Mesh3D.hh"
+#include "types/Material.hh"
 
 
 namespace gamedev
@@ -70,11 +71,32 @@ public:
      * Loads a mesh, uploads it and stores its VAO and bounds under its lower-case path and name.
      *
      * If two files share a name, the name keeps referring to the first one.
+     * The mesh's material comes from its name (see `MaterialFromName`).
      *
      * @param mesh_path Path of the `.obj` file.
      * @return False if `Mesh3D::loadFromFile` fails (also for meshes without texture coordinates) or the path is already registered.
      */
     bool registerObject(std::filesystem::path mesh_path);
+
+    /**
+     * Bounds and material of a registered mesh, looked up by its VAO (as the renderer sees an instance).
+     *
+     * @param vao VAO of an instance.
+     * @return The mesh's info, or nullptr for VAOs that were not registered here (e.g. the terrain).
+     */
+    MeshInfo const* getMeshInfo(glow::VertexArray const* vao) const;
+
+    /**
+     * Material of a mesh by its lower-case file name.
+     *
+     * Foliage (trees, bushes, grass) and cloth (tents, banners) let sunlight through.
+     * Bare wood and cloth are rougher than the default, foliage, stone and rock are smoother.
+     * Everything else gets the default.
+     *
+     * @param name Lower-case file name without extension.
+     * @return The material.
+     */
+    static Material MaterialFromName(std::string const& name);
 
     /// VAO of a registered mesh by name or path (an unknown path falls back to its file name), or nullptr.
     glow::SharedVertexArray getVAO(std::filesystem::path identifier);
@@ -119,5 +141,6 @@ private:
     std::unordered_map<std::string, std::string> mMapNameToID;                    ///< Lower-case name -> path.
     std::unordered_map<std::string, glow::SharedVertexArray> mMapObjectPathToVAO; ///< Lower-case path -> VAO.
     std::unordered_map<std::string, tg::aabb3> mMapObjectPathToAABB;              ///< Lower-case path -> local bounds.
+    std::unordered_map<glow::VertexArray const*, MeshInfo> mMapVAOToMeshInfo;     ///< VAO -> bounds and material.
 };
 }

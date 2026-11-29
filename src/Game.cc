@@ -169,7 +169,7 @@ void Game::init()
     mEnvironmentSys = std::make_shared<gamedev::EnvironmentSystem>();
 
     // Initialize systems
-    mRenderSys->Init(*mECS);
+    mRenderSys->Init(*mECS, mGameAssets);
     mPhysicsSys->Init(*mECS);
     mEnvironmentSys->Init(*mECS);
     mLightSys->Init(*mECS);
@@ -200,6 +200,7 @@ void Game::init()
     mTerrain->setWaterTexture(mGameAssets->mTexAlbedoPolyPalette);
     mTerrain->CreateGround(tg::pos3(0), tg::size3(3));
     mTerrain->CreateWater(tg::pos3(0), tg::size3(3));
+    mRenderSys->SetWater(mTerrain->GetWaterHandle(), mTerrain->GetWaterBounds());
 
     mPhysicsSys->SetTerrain(mTerrain);
     mAnimationSys->SetTerrain(mTerrain);
@@ -387,7 +388,7 @@ void Game::render(float elapsedSeconds)
     mRenderSys->UpdateSepia(mSepiaStrength);
     mRenderSys->UpdateDesaturation(mGamelogicSys->GetDesaturation());
     mRenderSys->UpdateVignette(mVignetteColor, mGamelogicSys->GetVignetteRadius(), mVignetteSoftness, mVignetteIntensity);
-    mRenderSys->UpdateDistFadeoff(mDistFadeoffColor, mDistFadeoffIntensity);
+    mRenderSys->UpdateSettings(mRenderSettings);
     mRenderSys->UpdateSelected(mAdvancedFeatures.mSelectedInstance);
     mRenderSys->UpdateOutlined(mGamelogicSys->GetOutlinedHandles(), mGamelogicSys->GetOutlinedColors());
     mRenderSys->UpdateSelected(mAdvancedFeatures.mSelectedInstance);
@@ -411,7 +412,7 @@ void Game::render(float elapsedSeconds)
     mRenderSys->SwitchLightShading(mEnableAmbLight, mEnableDirLight, mEnablePointLight);
     mRenderSys->SwitchShadowShading(mEnablePointShadows, mEnableDirShadows);
     mRenderSys->SwitchGameShading(mEnableFogOfWar);
-    mRenderSys->SwitchPostProcessing(mEnableSRGBCurve, mEnableTonemap, mEnableSepia, mEnableVignette, mEnableDesaturate, mEnableBloom, mEnableDistFadeoff);
+    mRenderSys->SwitchPostProcessing(mEnableSRGBCurve, mEnableTonemap, mEnableSepia, mEnableVignette, mEnableDesaturate, mEnableBloom);
     mRenderSys->SwitchParticles(mEnableParticleSpawn);
 
     if (mEnableParticleSpawn)
@@ -609,7 +610,8 @@ void Game::onGui()
                     if (mEnableDirLight)
                     {
                         ImGui::Text("Sun Light");
-                        ImGui::SliderFloat2("SPosition", &mSunTheta, -360.f, 360.f);
+                        ImGui::SliderFloat("Sun Polar Angle", &mSunTheta, 0.f, 100.f);
+                        ImGui::SliderFloat("Sun Azimuth", &mSunPhi, -180.f, 180.f);
                         ImGui::ColorEdit3("SColor", &mSunColor.x);
                         ImGui::SliderFloat("SIntensity", &mSunIntensity, 0.f, 10.f);
                         ImGui::NewLine();
@@ -618,10 +620,70 @@ void Game::onGui()
                     if (mEnableAmbLight)
                     {
                         ImGui::Text("Ambient Light");
-                        ImGui::SliderFloat("Desaturation Strength", &mDesaturationStrength, 0.f, 1.f);
-                        ImGui::SliderFloat("AIntensity", &mAmbientIntensity, 0.f, 1.f);
+                        ImGui::ColorEdit3("ATint", &mAmbientColor.x);
+                        ImGui::SliderFloat("AIntensity", &mAmbientIntensity, 0.f, 3.f);
                     }
 
+
+                    ImGui::TreePop();
+                }
+
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::Spacing();
+
+                if (ImGui::TreeNodeEx("Lighting & Atmosphere"))
+                {
+                    auto& rs = mRenderSettings;
+
+                    ImGui::Text("Image");
+                    char const* const msaaLabels[] = {"Off", "2x", "4x", "8x"};
+                    int msaa = rs.msaaSamples >= 8 ? 3 : rs.msaaSamples >= 4 ? 2 : rs.msaaSamples >= 2 ? 1 : 0;
+                    if (ImGui::Combo("MSAA", &msaa, msaaLabels, 4))
+                        rs.msaaSamples = 1 << msaa;
+                    ImGui::SliderFloat("Exposure (EV)", &rs.exposure, -4.f, 4.f);
+                    int tonemapper = int(rs.tonemapper);
+                    if (ImGui::Combo("Tonemapper", &tonemapper, "AgX\0AgX Punchy\0ACES\0"))
+                        rs.tonemapper = gamedev::Tonemapper(tonemapper);
+                    ImGui::SliderFloat("Saturation", &rs.saturation, 0.f, 2.f);
+                    ImGui::SliderFloat("Contrast", &rs.contrast, 0.5f, 1.5f);
+                    ImGui::Checkbox("Bloom##settings", &rs.bloom);
+                    ImGui::SliderFloat("Bloom Strength", &rs.bloomStrength, 0.f, 0.3f);
+                    ImGui::SliderFloat("Sun Disc Size", &rs.sunDiscSize, 0.5f, 10.f);
+                    ImGui::SliderFloat("Fire Brightness", &rs.emissiveStrength, 0.f, 20.f);
+                    ImGui::NewLine();
+
+                    ImGui::Text("Fog");
+                    ImGui::Checkbox("Height Fog", &rs.fog);
+                    ImGui::SliderFloat("Fog Height", &rs.fogHeight, -3.f, 5.f);
+                    ImGui::SliderFloat("Haze Density", &rs.hazeDensity, 0.f, 0.02f, "%.4f");
+                    ImGui::SliderFloat("Haze Falloff", &rs.hazeFalloff, 0.001f, 0.1f, "%.4f");
+                    ImGui::ColorEdit3("Haze Color", &rs.hazeColor.x);
+                    ImGui::SliderFloat("Ground Fog Density", &rs.groundFogDensity, 0.f, 0.2f, "%.3f");
+                    ImGui::SliderFloat("Ground Fog Falloff", &rs.groundFogFalloff, 0.05f, 2.f);
+                    ImGui::SliderFloat("Sun Glow (Anisotropy)", &rs.fogAnisotropy, 0.f, 0.9f);
+                    ImGui::ColorEdit3("Fog Albedo", &rs.fogAlbedo.x);
+                    ImGui::Checkbox("Light Shafts", &rs.lightShafts);
+                    ImGui::SliderInt("Light Shaft Steps", &rs.lightShaftSteps, 8, 64);
+                    ImGui::NewLine();
+
+                    ImGui::Text("Ambient Occlusion");
+                    ImGui::Checkbox("Enable AO", &rs.ambientOcclusion);
+                    ImGui::SliderFloat("AO Radius", &rs.aoRadius, 0.1f, 4.f);
+                    ImGui::SliderFloat("AO Strength", &rs.aoStrength, 0.25f, 3.f);
+                    ImGui::NewLine();
+
+                    ImGui::Text("Water");
+                    ImGui::Checkbox("Reflections", &rs.waterReflections);
+                    ImGui::SliderFloat("Wave Height", &rs.waveHeight, 0.f, 0.3f);
+                    ImGui::SliderFloat("Foam Width", &rs.foamWidth, 0.f, 1.f);
+                    ImGui::ColorEdit3("Absorption", &rs.waterAbsorption.x, ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR);
+                    ImGui::ColorEdit3("Deep Color", &rs.waterScatter.x, ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR);
+
+                    ImGui::Combo("Debug View", &rs.debugView, "Off\0Ambient Occlusion\0Light Shafts\0Sky Light\0");
+
+                    if (ImGui::Button("Reset##rendersettings"))
+                        rs = {};
 
                     ImGui::TreePop();
                 }
@@ -662,13 +724,6 @@ void Game::onGui()
                         ImGui::SliderFloat("Vignette Softness", &mVignetteSoftness, 0.f, 1.f);
                         ImGui::ColorEdit3("Vignette Color", &mVignetteColor.x);
                     }
-                    ImGui::Checkbox("Distance Fadeoff", &mEnableDistFadeoff);
-                    if (mEnableDistFadeoff)
-                    {
-                        ImGui::SliderFloat("Fadeoff Intensity", &mDistFadeoffIntensity, 0.f, 10.f);
-                        ImGui::ColorEdit3("Fadeoff Color", &mDistFadeoffColor.x);
-                    }
-
                     ImGui::Checkbox("Bloom", &mEnableBloom);
                     ImGui::Checkbox("Particles", &mEnableParticleSpawn);
 

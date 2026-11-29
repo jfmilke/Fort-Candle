@@ -130,8 +130,37 @@ bool gamedev::GameObjects::registerObject(std::filesystem::path mesh_path)
     mMapNameToID.insert({objName, objPath});
     mMapObjectPathToVAO.insert({objPath, vao});
     mMapObjectPathToAABB.insert({objPath, tg::aabb3(aabb.min, aabb.max)});
+    mMapVAOToMeshInfo.insert({vao.get(), MeshInfo{tg::aabb3(aabb.min, aabb.max), MaterialFromName(objName)}});
 
     return true;
+}
+
+gamedev::MeshInfo const* gamedev::GameObjects::getMeshInfo(glow::VertexArray const* vao) const
+{
+    auto const it = mMapVAOToMeshInfo.find(vao);
+    return it != mMapVAOToMeshInfo.end() ? &it->second : nullptr;
+}
+
+gamedev::Material gamedev::GameObjects::MaterialFromName(std::string const& name)
+{
+    auto const has = [&](char const* part) { return name.find(part) != std::string::npos; };
+
+    Material material;
+    if (has("dead") || has("stump") || has("trunk"))
+        material.roughness = 0.9f; // bare wood
+    else if (has("tree") || has("bush") || has("grass"))
+    {
+        material.roughness = 0.75f;
+        material.translucency = has("grass") ? 0.6f : 0.5f;
+    }
+    else if (has("stone") || has("rock"))
+        material.roughness = 0.6f; // a little sheen on the flat facets
+    else if (has("tent") || has("banner"))
+    {
+        material.roughness = 0.9f; // cloth
+        material.translucency = 0.25f;
+    }
+    return material;
 }
 
 glow::SharedVertexArray gamedev::GameObjects::getVAO(std::filesystem::path identifier)

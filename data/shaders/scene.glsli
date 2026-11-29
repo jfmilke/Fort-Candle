@@ -1,0 +1,154 @@
+#pragma once
+
+#ifndef SCENE_GLSL_I_
+#define SCENE_GLSL_I_
+
+#include "math.glsli"
+
+// Lighting and fog shared by all forward shaders (scene, sky, water, particles) and the light shafts.
+//
+// Light units follow brdf.glsli: a light "color" is its irradiance / pi, so a white Lambert surface facing it has that radiance.
+// The sun color and the sky light come from the atmosphere (uAtmoConstants), so sky, sun, ambient and fog always match.
+
+// Atmosphere constants (8 x 1): 0-3 sky irradiance as L1 spherical harmonics (radiance coefficients), 4 sun light color,
+// 5 average sky radiance (for the fog)
+uniform sampler2D uAtmoConstants;
+
+uniform vec3 uSunDir;        // towards the sun
+uniform vec3 uCamPos;        // camera (in the reflection pass: the mirrored camera)
+uniform vec3 uAmbientScale;  // artistic tint and scale of the sky light
+
+// Two exponential height layers, both relative to uFogHeight (the water level):
+//  - haze: thins out slowly with height (a hazy horizon under a clear sky); its extinction is spectral (uHazeColor, blue scatters
+//    most like in air), so distant things turn blue in the shade and warm towards the sun (aerial perspective);
+//  - ground fog: grey mist close to the ground that glows towards the sun, where the light shafts show best.
+uniform bool uFogEnabled;
+uniform float uFogHeight;
+uniform float uHazeDensity; // blue channel
+uniform float uHazeFalloff;
+uniform vec3 uHazeColor; // relative extinction per channel
+uniform float uGroundFogDensity;
+uniform float uGroundFogFalloff;
+uniform float uFogAnisotropy; // of the ground fog
+uniform vec3 uFogAlbedo;
+uniform float uFogMaxDistance;
+
+// Planar reflection pass: the fog path runs from the real camera to the mirror plane and on to the surface
+uniform bool uMirrored;
+uniform float uMirrorHeight;
+uniform vec3 uRealCamPos;
+
+vec3 sunLightColor() { return texelFetch(uAtmoConstants, ivec2(4, 0), 0).rgb; }
+
+// Irradiance from the sky (and the ground below the horizon) on a surface with normal n
+vec3 skyIrradiance(vec3 n)
+{
+    vec3 c0 = texelFetch(uAtmoConstants, ivec2(0, 0), 0).rgb;
+    vec3 c1 = texelFetch(uAtmoConstants, ivec2(1, 0), 0).rgb;
+    vec3 c2 = texelFetch(uAtmoConstants, ivec2(2, 0), 0).rgb;
+    vec3 c3 = texelFetch(uAtmoConstants, ivec2(3, 0), 0).rgb;
+    // convolution with the clamped cosine: A0 = pi, A1 = 2pi/3
+    vec3 e = M_PI * 0.282095 * c0 + (2.0 * M_PI / 3.0) * 0.488603 * (c1 * n.x + c2 * n.y + c3 * n.z);
+    return max(e, vec3(0.0)) * uAmbientScale;
+}
+
+vec3 skyAverageRadiance() { return texelFetch(uAtmoConstants, ivec2(5, 0), 0).rgb * uAmbientScale; }
+
+float phaseHenyeyGreenstein(float cosTheta, float g)
+{
+    float g2 = g * g;
+    return (1.0 - g2) / (4.0 * M_PI * pow(max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4), 1.5));
+}
+
+// Phase functions: forward lobes (the glow around the sun) on top of isotropic scattering
+float hazePhase(float cosTheta) { return mix(1.0 / (4.0 * M_PI), phaseHenyeyGreenstein(cosTheta, 0.4), 0.5); }
+float groundFogPhase(float cosTheta) { return mix(1.0 / (4.0 * M_PI), phaseHenyeyGreenstein(cosTheta, uFogAnisotropy), 0.7); }
+
+float fogLayerDensity(float y, float density, float falloff) { return density * exp(min(-falloff * (y - uFogHeight), 3.0)); }
+
+// Extinction or optical depth of both layers
+struct FogSample
+{
+    vec3 haze; // spectral
+    float ground;
+};
+
+FogSample fogExtinction(vec3 p)
+{
+    FogSample f;
+    f.haze = fogLayerDensity(p.y, uHazeDensity, uHazeFalloff) * uHazeColor;
+    f.ground = fogLayerDensity(p.y, uGroundFogDensity, uGroundFogFalloff);
+    return f;
+}
+
+// Optical depth of one exponential layer on the straight segment a -> b (closed form)
+float fogLayerOpticalDepth(vec3 a, vec3 b, float density, float falloff)
+{
+    float x = falloff * (b.y - a.y);
+    float factor = abs(x) > 1e-3 ? (1.0 - exp(-x)) / x : 1.0 - 0.5 * x;
+    return length(b - a) * fogLayerDensity(a.y, density, falloff) * factor;
+}
+
+// Optical depth of both layers on the straight segment a -> b
+FogSample fogOpticalDepth(vec3 a, vec3 b)
+{
+    FogSample f;
+    f.haze = fogLayerOpticalDepth(a, b, uHazeDensity, uHazeFalloff) * uHazeColor;
+    f.ground = fogLayerOpticalDepth(a, b, uGroundFogDensity, uGroundFogFalloff);
+    return f;
+}
+
+vec3 fogTransmittance(FogSample opticalDepth) { return exp(-(opticalDepth.haze + opticalDepth.ground)); }
+
+// Optical depth from the camera to p
+FogSample viewOpticalDepth(vec3 p)
+{
+    if (uMirrored)
+    {
+        float t = (uMirrorHeight - uCamPos.y) / (p.y - uCamPos.y);
+        vec3 w = uCamPos + (p - uCamPos) * clamp(t, 0.0, 1.0);
+        FogSample a = fogOpticalDepth(uRealCamPos, w);
+        FogSample b = fogOpticalDepth(w, p);
+        a.haze += b.haze;
+        a.ground += b.ground;
+        return a;
+    }
+    return fogOpticalDepth(uCamPos, p);
+}
+
+// Sun light scattered towards the camera per unit of length, for both layers (the light shafts take shadows into account)
+vec3 fogSunSource(FogSample extinction, float cosTheta)
+{
+    return uFogAlbedo * sunLightColor() * M_PI * (extinction.haze * hazePhase(cosTheta) + extinction.ground * groundFogPhase(cosTheta));
+}
+
+// Fog between the camera and p: color * transmittance + inscatter
+void fogTerms(vec3 p, out vec3 transmittance, out vec3 inscatter)
+{
+    if (!uFogEnabled)
+    {
+        transmittance = vec3(1.0);
+        inscatter = vec3(0.0);
+        return;
+    }
+    FogSample opticalDepth = viewOpticalDepth(p);
+    vec3 total = opticalDepth.haze + opticalDepth.ground;
+    transmittance = exp(-total);
+
+    // constant source along the ray (per layer): inscatter = source * (1 - transmittance), weighted by the layers' optical depths
+    float cosTheta = dot(normalize(p - uCamPos), uSunDir);
+    vec3 source = fogSunSource(opticalDepth, cosTheta) + uFogAlbedo * skyAverageRadiance() * total;
+    inscatter = source / max(total, vec3(1e-6)) * (1.0 - transmittance);
+}
+
+vec3 applyFog(vec3 color, vec3 p, out vec3 transmittance)
+{
+    vec3 inscatter;
+    fogTerms(p, transmittance, inscatter);
+    return color * transmittance + inscatter;
+}
+
+// Interleaved gradient noise (Jimenez 2014): cheap per-pixel jitter that a small blur turns smooth
+float interleavedGradientNoise(vec2 pixel) { return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715)))); }
+
+#endif

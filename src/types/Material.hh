@@ -1,30 +1,25 @@
 #pragma once
-#include <glow/fwd.hh>
-#include <typed-geometry/tg.hh>
 
+#include <typed-geometry/types/objects/aabb.hh>
 
 namespace gamedev
 {
 /**
- * Surface material with PBR parameters and textures.
+ * Surface properties of a mesh for the scene shader.
  *
- * Unused: the `poly` shader uses fixed material parameters.
+ * All meshes share the palette texture for their color, so a mesh has one material for all its faces.
+ * `GameObjects` assigns them by file name when it registers a mesh (see `GameObjects::registerObject`).
  */
 struct Material
 {
-    // material
-    float metallic = 0.0;     ///< Metalness [0, 1].
-    float reflectivity = 0.3; ///< Reflectivity [0, 1].
-    float translucency = 0.0; ///< Translucency [0, 1].
+    float roughness = 0.8f;   ///< GGX roughness [0.025, 1]; flat-shaded facets with low roughness catch sharp highlights.
+    float translucency = 0.f; ///< Sunlight passing through thin surfaces such as leaves and grass [0, 1].
+};
 
-    // textures
-    float textureScale = 1.0f;          ///< Texture coordinate scale.
-    glow::SharedTexture2D texAlbedo;    ///< Base color.
-    glow::SharedTexture2D texAO;        ///< Ambient occlusion.
-    glow::SharedTexture2D texHeight;    ///< Height map.
-    glow::SharedTexture2D texNormal;    ///< Normal map.
-    glow::SharedTexture2D texRoughness; ///< Roughness.
-
-    bool opaque = true; ///< False for transparent materials.
+/// What the renderer needs to know about a registered mesh.
+struct MeshInfo
+{
+    tg::aabb3 bounds;  ///< Local-space bounds (for frustum culling).
+    Material material; ///< Surface properties.
 };
 }

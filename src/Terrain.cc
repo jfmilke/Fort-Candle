@@ -178,3 +178,9 @@ pm::minmax_t<tg::pos3> gamedev::Terrain::getMapWaterExtents()
 }
 
 tg::aabb3 gamedev::Terrain::GetSize() { return {mMapExtents.min, mMapExtents.max}; }
+
+tg::aabb3 gamedev::Terrain::GetWaterBounds()
+{
+    auto const extents = getMapWaterExtents();
+    return {extents.min, extents.max};
+}

@@ -1,23 +1,20 @@
+// Fire and ember particles: emissive cubes, fogged like the scene
+
+#include "scene.glsli"
+
+uniform float uEmissive; // brightness of a fully hot particle
 
 in vec3 vColor;
 in vec3 vWorldPos;
 in float vBlend;
 
 out vec3 fColor;
-out vec4 fBright;
-
-vec3 saturate(vec3 x) { return clamp(x, vec3(0.0), vec3(1.0)); }
-
-vec3 desaturate(vec3 color, float strength)
-{
-    float lum = dot(color, vec3(0.3, 0.59, 0.11));
-
-    return mix(color, vec3(lum), strength);
-}
 
 void main()
 {
-    fColor = mix(vColor * 0.2, vColor, vBlend);
+    // the particle colors are sRGB values
+    vec3 color = pow(mix(vColor * 0.2, vColor, vBlend), vec3(2.2)) * uEmissive;
 
-    fBright = vec4(fColor, 1.0);        
+    vec3 transmittance;
+    fColor = applyFog(color, vWorldPos, transmittance);
 }

@@ -95,6 +95,12 @@ public:
     /// World-space bounds of the ground.
     tg::aabb3 GetSize();
 
+    /// Water instance (created by `CreateWater`), or an invalid handle.
+    InstanceHandle GetWaterHandle() const { return mWaterHandle; }
+
+    /// World-space bounds of the water mesh, a flat rectangle (min.y = max.y = water level). Requires `CreateWater`.
+    tg::aabb3 GetWaterBounds();
+
 private:
     /**
      * Rasterizes a mesh into `mHeightMap` (highest surface per cell, -20000 where there is none) and stores its bounds in `mMapExtents`.

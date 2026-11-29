@@ -111,11 +111,10 @@ private:
     bool mEnablePostProcess = true; ///< Unused: the debug UI's "Invert colors" sets it, but the renderer never gets it.
     bool mEnableTonemap = true;     ///< Tonemapping.
     bool mEnableSRGBCurve = true;   ///< Gamma correction.
-    bool mEnableSepia = true;       ///< Sepia.
+    bool mEnableSepia = false;      ///< Sepia.
     bool mEnableVignette = true;    ///< Vignette.
     bool mEnableDesaturate = true;  ///< Desaturation.
     bool mEnableBloom = true;       ///< Bloom.
-    bool mEnableDistFadeoff = true; ///< Distance fade.
 
     // Particles
     bool mEnableParticleSpawn = true; ///< Simulate and draw particles.
@@ -133,13 +132,13 @@ private:
     int mDirShadowResolution = 4096;   ///< Edge length of the sun shadow map, which covers all visible ground.
 
     // Lighting
-    tg::vec3 mAmbientColor = {0.75, 1.0, 0.9}; ///< Ambient light color.
-    float mAmbientIntensity = 0.5;             ///< Ambient light intensity.
+    tg::vec3 mAmbientColor = {1.0, 1.0, 1.0}; ///< Tint of the sky light (its color comes from the atmosphere).
+    float mAmbientIntensity = 1.0;            ///< Scale of the sky light.
 
-    float mSunTheta = 70;                     ///< Sun polar angle in degrees.
-    float mSunPhi = -64;                      ///< Sun azimuth in degrees.
-    tg::vec3 mSunColor = {0.985, 1.0, 0.876}; ///< Sun color.
-    float mSunIntensity = 1.0;                ///< Sun intensity.
+    float mSunTheta = 80;                 ///< Sun polar angle in degrees (80: 10° above the horizon, golden hour).
+    float mSunPhi = -64;                  ///< Sun azimuth in degrees.
+    tg::vec3 mSunColor = {1.0, 1.0, 1.0}; ///< Tint of the sun outside the atmosphere (the atmosphere colors it by its elevation).
+    float mSunIntensity = 1.0;            ///< Scale of the sun's illuminance.
 
     tg::pos3 mSPLPosition = {0.0, 0.0, 0.0}; ///< Unused: editable in the debug UI only.
     tg::vec3 mSPLColor = {1.0, 1.0, 1.0};    ///< Unused: editable in the debug UI only.
@@ -147,14 +146,15 @@ private:
     float mSPLRadius = 50.0;                 ///< Unused: editable in the debug UI only.
 
     // FFX
-    float mDesaturationStrength = 0.3;                        ///< Unused: the desaturation comes from the `GamelogicSystem`.
-    float mSepiaStrength = 0.2;                               ///< Sepia strength.
-    float mVignetteIntensity = 0.5;                           ///< Vignette strength.
-    float mVignetteRadius = 0.75;                             ///< Unused: the vignette radius comes from the `GamelogicSystem`.
-    float mVignetteSoftness = 0.4;                            ///< Vignette softness.
-    tg::vec3 mVignetteColor = tg::vec3::zero;                 ///< Vignette color.
-    float mDistFadeoffIntensity = 4.0;                        ///< Distance fade strength.
-    tg::vec3 mDistFadeoffColor = tg::vec3(9, 34, 80) / 255.0; ///< Distance fade color.
+    float mDesaturationStrength = 0.3;        ///< Unused: the desaturation comes from the `GamelogicSystem`.
+    float mSepiaStrength = 0.2;               ///< Sepia strength.
+    float mVignetteIntensity = 0.5;           ///< Vignette strength.
+    float mVignetteRadius = 0.75;             ///< Unused: the vignette radius comes from the `GamelogicSystem`.
+    float mVignetteSoftness = 0.4;            ///< Vignette softness.
+    tg::vec3 mVignetteColor = tg::vec3::zero; ///< Vignette color.
+
+    // Renderer
+    gamedev::RenderSettings mRenderSettings; ///< Atmosphere, fog, water, effects and grading (debug UI: "Lighting & Atmosphere").
 
     // Audio (volumes in percent)
     float mMasterVolume = 100.0;  ///< Master volume.

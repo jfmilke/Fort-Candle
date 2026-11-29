@@ -1,26 +1,40 @@
 #pragma once
 
+#include <array>
+#include <vector>
+
+#include "GameObjects.hh"
 #include "advanced/World.hh"
 #include "ecs/Engine.hh"
 #include "ecs/System.hh"
 #include "types/Light.hh"
+#include "types/Material.hh"
+#include "types/RenderSettings.hh"
 
 namespace gamedev
 {
 /**
- * Forward renderer for all instances with a `Render` component.
+ * Forward renderer for all instances with a `Render` component: low-poly meshes under a physically based sky.
  *
- * `Game::render()` pushes the per-frame state (camera, lights, effect parameters, selection, outlines)
+ * `Game::render()` pushes the per-frame state (camera, lights, settings, effect parameters, selection, outlines)
  * through the `Update*` / `Switch*` functions and then calls `Update`, which renders one frame:
  *
- *  1. Shadows: point-light shadow cube map (`depth` shader) and directional shadow map
+ *  1. Atmosphere: sky-view LUT and the atmosphere constants (sun color, sky light, fog light) for the sun direction
+ *     (`atmo_*` shaders; the transmittance and multiple scattering LUTs are computed once).
+ *  2. Shadows: point-light shadow cube map (`depth` shader) and directional shadow map
  *     (`depth_dir` shader, orthographic, fitted to the visible ground, see `RenderDepthMap`).
- *  2. Scene: skybox (`background`) and all instances (`poly`) into the HDR scene framebuffer (color, bright parts, picking IDs, depth).
- *  3. Particles (`particles`) and outlines of the selected/highlighted instances (`outline_forward`).
- *  4. Bloom (5 ping-pong `blur` passes).
- *  5. Post-processing to the screen (`output`: tonemap, gamma, sepia, vignette, desaturation, distance fade).
- *  6. Outline resolve (`outline_resolve`).
+ *  3. Planar reflection of the scene in the water plane (`background`, `poly`; half resolution), if the water is visible.
+ *  4. Scene, multisampled: sky (`background`), all instances (`poly`) and particles (`particles`), each with inline height fog,
+ *     into color, ambient light (for the ambient occlusion), picking IDs and depth; then resolved.
+ *  5. Water (`water`): refracts the resolved scene, reflects the reflection; resolved again.
+ *  6. Half-resolution effects (`effects`, two `blur` passes): ambient occlusion and ray-marched light shafts.
+ *  7. Composite (`composite`), bloom mip chain (`bloom_down`, `bloom_up`), and the output to the screen
+ *     (`output`: exposure, tone mapping, grading, desaturation, sepia, vignette).
+ *  8. Outlines of the selected/highlighted instances (`outline_forward`, `outline_resolve`).
  *
+ * The scene, reflection and shadow passes draw only the instances that can be visible in them
+ * (bounding sphere against the pass's frustum, from the mesh bounds in `GameObjects`).
+ * The terrain has no such bounds and is always drawn; outlines are not culled.
  * Shaders are loaded from `data/shaders/` by `InitResources`.
  * The picking buffer stores the instance handle per pixel for mouse selection.
  * Needs an OpenGL context.
@@ -29,11 +43,12 @@ class RenderSystem : public System
 {
 public:
     /**
-     * Stores the ECS and loads the quad and skybox.
+     * Stores the ECS and the asset manager.
      *
      * @param ecs The ECS; must outlive this object.
+     * @param assets Mesh bounds and materials (by VAO).
      */
-    void Init(EngineECS& ecs);
+    void Init(EngineECS& ecs, SharedGameObjects assets);
 
     /**
      * Renders one frame (see class description).
@@ -43,7 +58,7 @@ public:
     void Update(float dt);
 
     /**
-     * Creates render targets and framebuffers and loads textures, meshes and shaders.
+     * Creates render targets and framebuffers, loads shaders and computes the static atmosphere LUTs.
      *
      * Set the shadow resolutions before (the point shadow cube map keeps the resolution it is created with).
      */
@@ -51,6 +66,14 @@ public:
 
     /// Sets the particle VAO (cube with per-instance attributes, from the `ParticleSystem`).
     void InitParticles(glow::SharedVertexArray& vao);
+
+    /**
+     * Sets the water: its instance is no longer drawn as a mesh but as a finer, animated grid over its bounds.
+     *
+     * @param handle Water instance (stays the picking target of the water).
+     * @param bounds World-space bounds of the water rectangle; `min.y` is the water level.
+     */
+    void SetWater(InstanceHandle handle, tg::aabb3 const& bounds);
 
     /**
      * Resizes all screen-sized render targets.
@@ -78,12 +101,6 @@ public:
      */
     tg::pos3 MouseToWorld(int x, int y);
 
-    /// Binds the particle shader with the camera matrices and returns it.
-    glow::UsedProgram GetParticleShader();
-
-    /// Framebuffer particles are drawn into (the scene framebuffer).
-    glow::SharedFramebuffer& GetParticleFramebuffer();
-
     /// Number of draw calls of the last frame.
     long int GetDrawCalls();
 
@@ -110,10 +127,13 @@ public:
     /// Sets the edge length of the point shadow cube map faces (only used when the cube map is created).
     void UpdatePointShadowResolution(int sqrt_resolution);
 
-    /// Sets the ambient light.
+    /// Sets the artistic parameters (atmosphere, fog, effects, grading); a new MSAA sample count applies at once.
+    void UpdateSettings(const RenderSettings& settings);
+
+    /// Sets the tint and scale of the sky light (the sky's own color comes from the atmosphere).
     void UpdateAmbientLight(const AmbientLight& ambLight);
 
-    /// Sets the sun.
+    /// Sets the sun: its direction, and as color the tint and scale of its illuminance outside the atmosphere.
     void UpdateDirectionalLight(const DirectionalLight& dirLight);
 
     /// Sets the regular point lights (uploaded to the `ubPointLights` uniform buffer).
@@ -130,9 +150,6 @@ public:
 
     /// Sets the desaturation strength [0, 1].
     void UpdateDesaturation(float strength);
-
-    /// Sets the color and strength of the fade-out with distance from the camera.
-    void UpdateDistFadeoff(const tg::vec3& color, float strength);
 
     /// Sets the number of particles to draw.
     void UpdateParticleCount(long int particleCount);
@@ -156,19 +173,63 @@ public:
     void SwitchGameShading(bool fogOfWar);
 
     /// Enables the post-processing effects.
-    void SwitchPostProcessing(bool sRGB, bool tonemap, bool sepia, bool vignette, bool desaturate, bool bloom, bool fadeoff);
+    void SwitchPostProcessing(bool sRGB, bool tonemap, bool sepia, bool vignette, bool desaturate, bool bloom);
 
     /// Enables drawing particles.
     void SwitchParticles(bool particles);
 
-    /// Clears all scene render targets (color to the background color, depth to 1, picking to invalid).
-    void Clear();
+private:
+    /// A camera of a pass that shades the scene (the main view or the mirrored view of the reflection).
+    struct PassView
+    {
+        tg::mat4 view;         ///< World to view space.
+        tg::mat4 proj;         ///< View to clip space.
+        tg::pos3 position;     ///< Camera position (mirrored for the reflection).
+        tg::vec4 clipPlane;    ///< `poly.vsh` keeps dot(plane, (p, 1)) >= 0.
+        bool mirrored = false; ///< Reflection pass.
+    };
 
-    /// Draws all instances with the `poly` shader into the bound scene framebuffer.
-    void RenderScene();
+    /// An instance prepared for drawing in this frame.
+    struct DrawItem
+    {
+        glow::VertexArray* vao;                 ///< Mesh.
+        glow::SharedTexture2D const* texAlbedo; ///< Palette texture (owned by the instance).
+        tg::mat4x3 model;                       ///< Model matrix.
+        tg::pos3 center;                        ///< World-space bounding sphere center.
+        float radius;                           ///< Bounding sphere radius; negative: never culled.
+        Material material;                      ///< Surface properties.
+        uint32_t pickingId;                     ///< Instance handle value.
+        uint32_t albedoBias;                    ///< Packed RGBA tint.
+    };
 
-    /// Combines scene, bloom and effects into the default framebuffer (`output` shader).
-    void RenderPostProcessing();
+    /// Six planes (inside: dot(xyz, p) + w >= 0) of a view frustum.
+    using Frustum = std::array<tg::vec4, 6>;
+
+    /**
+     * Extracts the frustum planes of a view-projection matrix (Gribb-Hartmann); works for perspective and orthographic projections.
+     *
+     * @param viewProj World to clip space.
+     * @return The six planes, normalized.
+     */
+    static Frustum FrustumOf(tg::mat4 const& viewProj);
+
+    /**
+     * Tests an item's bounding sphere against a frustum.
+     *
+     * @param frustum Planes from `FrustumOf`.
+     * @param item Item to test; one with a negative radius is never culled.
+     * @return True if the sphere intersects the frustum.
+     */
+    static bool IsVisible(Frustum const& frustum, DrawItem const& item);
+
+    /// Collects the instances, their matrices, bounding spheres and materials (`mDrawItems`).
+    void PrepareDrawItems();
+
+    /// Renders the sky-view LUT and the atmosphere constants for the current sun.
+    void RenderAtmosphere();
+
+    /// Computes the transmittance and multiple scattering LUTs (once).
+    void RenderStaticAtmosphere();
 
     /**
      * Fits the sun's orthographic shadow camera to the visible ground and renders the directional shadow map.
@@ -181,18 +242,46 @@ public:
      */
     void RenderDepthMap();
 
-    /// Renders the six faces of the point shadow cube map around the shadow-casting light.
+    /// Renders the six faces of the point shadow cube map around the shadow-casting light (casters within its radius).
     void RenderDepthCubemap();
 
-    /**
-     * Outlines an instance in the default selection color (orange).
-     *
-     * @param handle Instance to outline; nothing happens if it is not live.
-     */
-    void RenderOutline(InstanceHandle handle);
+    /// Renders the scene mirrored in the water plane into the reflection target.
+    void RenderReflection();
 
     /**
-     * Draws an instance into the outline target (depth test `GL_EQUAL` against the scene).
+     * Draws the sky and the instances visible from a view with the `poly` shader into the bound framebuffer.
+     *
+     * @param view The camera of the pass.
+     */
+    void RenderSceneView(PassView const& view);
+
+    /// Draws the water grid into the multisampled scene (after the opaque scene was resolved).
+    void RenderWater();
+
+    /**
+     * Copies the multisampled scene targets into the single-sampled ones (one sample per pixel for picking IDs and depth).
+     *
+     * @param withAmbient Also copy the ambient light target (not needed after the water pass, which writes none).
+     */
+    void ResolveScene(bool withAmbient);
+
+    /// Ambient occlusion and light shafts at half resolution, then blurred.
+    void RenderHalfResEffects();
+
+    /// Applies the half-resolution effects to the scene (into the composite target).
+    void RenderComposite();
+
+    /// Downsamples and upsamples the composited scene into the bloom chain.
+    void RenderBloom();
+
+    /// Combines scene and bloom, tone maps and grades into the default framebuffer (`output` shader).
+    void RenderPostProcessing();
+
+    /// Draws all particles instanced into the multisampled scene framebuffer.
+    void RenderParticles();
+
+    /**
+     * Draws an instance into the outline target (depth test against the resolved scene, pulled slightly forward).
      *
      * @param handle Instance to outline; nothing happens if it is not live.
      * @param color RGBA outline color.
@@ -203,208 +292,233 @@ public:
     void RenderOutlineResolve();
 
     /**
-     * Draws all instances and their auxiliary models.
-     *
-     * @param shader Bound program; receives `uModel`, `uTexAlbedo`, `uPickingID` and `uAlbedoBiasPacked` per instance.
-     */
-    void RenderInstances(glow::UsedProgram& shader);
-
-    /// Draws the skybox.
-    void RenderBackground();
-
-    /// Draws all particles instanced into the scene framebuffer.
-    void RenderParticles();
-
-    /// Blurs the bright parts of the scene (5 horizontal + vertical ping-pong passes).
-    void RenderBloom();
-
-    /**
-     * Draws all instances for a shadow pass, with depth test and back-face culling.
+     * Draws the prepared instances that pass a filter, for depth-only passes.
      *
      * @param shader Bound program; receives `uModel` per instance.
+     * @param frustum Instances outside are skipped.
+     * @param sphereCenter Instances must also intersect this sphere (radius < 0: no sphere test).
+     * @param sphereRadius Radius of that sphere.
      */
-    void RenderDepth(glow::UsedProgram& shader);
+    void DrawDepth(glow::UsedProgram& shader, Frustum const& frustum, tg::pos3 sphereCenter = {}, float sphereRadius = -1.f);
 
-
-private:
     /**
-     * Draws the auxiliary models of an instance and logs a message per model. Unused: no instance has any.
+     * Sets the uniforms of `scene.glsli`: atmosphere constants, sun direction, camera and fog.
      *
-     * @param shader Bound program; receives `uModel`, `uTexAlbedo` and `uAlbedoBiasPacked` per model.
-     * @param instance Instance whose `auxModels` are drawn.
-     * @param parentTransform Model matrix of `instance`; the models' transforms are relative to it.
+     * @param shader Bound program that includes `scene.glsli`.
+     * @param view Camera of the pass (the fog of the reflection runs via the mirror plane).
      */
-    void RenderAuxiliary(glow::UsedProgram& shader, const Instance& instance, const tg::mat4x3& parentTransform);
+    void SetSceneUniforms(glow::UsedProgram& shader, PassView const& view);
 
-private:
+    /**
+     * Sets the uniforms of `shadows.glsli`: both shadow maps and the shadow-casting point light.
+     *
+     * @param shader Bound program that includes `shadows.glsli`.
+     */
+    void SetShadowUniforms(glow::UsedProgram& shader);
+
+    /**
+     * Sets the uniforms of the `poly` shader that are the same for all instances.
+     *
+     * @param shader Bound `poly` program.
+     * @param view Camera of the pass.
+     */
+    void SetupSceneShader(glow::UsedProgram& shader, PassView const& view);
+
     /// Creates the render targets (1x1 until `ResizeRenderTargets`), the point shadow cube map and the framebuffers.
     void CreateGFXResources();
 
-    /// Loads textures, meshes and shaders and sets up the point light uniform buffer.
+    /// Loads the shaders and sets up the point light uniform buffer.
     void LoadGFXResources();
 
     /// (Re)creates the directional shadow map if its resolution changed.
     void UpdateShadowMapTexture();
 
-    /**
-     * Sets the uniforms shared by the scene and shadow passes (time, camera, lights, shadow maps, switches).
-     *
-     * @param program Bound `poly` program.
-     */
-    void SetupSceneShader(glow::UsedProgram& program);
+    /// Sun illuminance outside the atmosphere (tint x scale x `kSunIlluminance`).
+    tg::vec3 SunIlluminance() const;
 
     // ECS Specifics
 private:
-    EngineECS* mECS = nullptr; ///< ECS (not owned).
-    long int mDrawCalls = 0;   ///< Draw calls of the current frame.
+    EngineECS* mECS = nullptr;        ///< ECS (not owned).
+    SharedGameObjects mAssets;        ///< Mesh bounds and materials.
+    long int mDrawCalls = 0;          ///< Draw calls of the current frame.
+    std::vector<DrawItem> mDrawItems; ///< Instances of the current frame (without the water).
 
 private:
     // Debug
-    bool mRenderNormals;   ///< Show normals instead of shading.
-    bool mRenderWireframe; ///< Render polygons as lines.
-    bool mEnableCullFaces; ///< Cull back faces.
+    bool mRenderNormals = false;   ///< Show normals instead of shading.
+    bool mRenderWireframe = false; ///< Render polygons as lines.
+    bool mEnableCullFaces = true;  ///< Cull back faces.
 
     // Shadows
-    bool mEnablePointShadows; ///< Point light shadows on.
-    bool mEnableDirShadows;   ///< Sun shadows on.
+    bool mEnablePointShadows = true; ///< Point light shadows on.
+    bool mEnableDirShadows = true;   ///< Sun shadows on.
 
     // Lighting
-    bool mEnablePointLight; ///< Point lights on.
-    bool mEnableDirLight;   ///< Sun on.
-    bool mEnableAmbLight;   ///< Ambient light on.
+    bool mEnablePointLight = true; ///< Point lights on.
+    bool mEnableDirLight = true;   ///< Sun on.
+    bool mEnableAmbLight = true;   ///< Ambient light on.
 
     // Gamelogic
-    bool mEnableFogOfWar; ///< Fog of war on.
+    bool mEnableFogOfWar = false; ///< Fog of war on.
 
     // FFX
-    bool mEnablePostProcess; ///< Passed as `uShowPostProcess` (inverts the foreground); never set (false).
-    bool mEnableTonemap;     ///< Tonemapping on.
-    bool mEnableSRGBCurve;   ///< Gamma correction on.
-    bool mEnableSepia;       ///< Sepia on.
-    bool mEnableVignette;    ///< Vignette on.
-    bool mEnableDesaturate;  ///< Desaturation on.
-    bool mEnableBloom;       ///< Bloom on.
-    bool mEnableDistFadeoff; ///< Distance fade on.
+    bool mEnablePostProcess = false; ///< Passed as `uShowPostProcess` (inverts the foreground); never set (false).
+    bool mEnableTonemap = true;      ///< Tonemapping on.
+    bool mEnableSRGBCurve = true;    ///< Gamma correction on (without tone mapping; the tone mappers output display values).
+    bool mEnableSepia = false;       ///< Sepia on.
+    bool mEnableVignette = true;     ///< Vignette on.
+    bool mEnableDesaturate = true;   ///< Desaturation on.
+    bool mEnableBloom = true;        ///< Bloom on (and `RenderSettings::bloom`).
 
     // Particles
-    bool mEnableParticles; ///< Particles on.
+    bool mEnableParticles = true; ///< Particles on.
+
+    RenderSettings mSettings; ///< Artistic parameters.
 
 private:
     // Camera
-    tg::pos3 mCameraPos;     ///< Camera position.
-    tg::vec3 mCameraForward; ///< View direction.
-    tg::vec3 mCameraUp;      ///< Up vector.
-    tg::isize2 mResolution;  ///< Window size in pixels.
-    float mNearPlane;        ///< Camera near plane.
-    float mFarPlane;         ///< Camera far plane.
-    tg::mat4 mProj;          ///< Camera projection.
-    tg::mat4 mView;          ///< Camera view matrix.
+    tg::pos3 mCameraPos;             ///< Camera position.
+    tg::vec3 mCameraForward;         ///< View direction.
+    tg::vec3 mCameraUp;              ///< Up vector.
+    tg::isize2 mResolution;          ///< Window size in pixels.
+    tg::isize2 mTargetSize = {1, 1}; ///< Size of the full-resolution render targets (`ResizeRenderTargets`).
+    float mNearPlane;                ///< Camera near plane.
+    float mFarPlane;                 ///< Camera far plane.
+    tg::mat4 mProj;                  ///< Camera projection.
+    tg::mat4 mView;                  ///< Camera view matrix.
 
     // Time
-    float mRuntime;  ///< Real time in seconds.
-    float mGametime; ///< Game time of day in seconds.
+    float mRuntime = 0.f;  ///< Real time in seconds.
+    float mGametime = 0.f; ///< Game time of day in seconds.
 
     // Shadows
     int mPointShadowResolution; ///< Edge length of the point shadow cube map faces.
     int mDirShadowResolution;   ///< Edge length of the directional shadow map.
 
-    float mShadowNearPlane; ///< Unused.
-    float mShadowFarPlane;  ///< Far plane of the point shadow cube map, which stores distance / far (`uFar` in the shaders).
+    float mShadowFarPlane = 500.f; ///< Far plane of the point shadow cube map, which stores distance / far (`uFar` in the shaders).
 
     tg::mat4 mDirShadowViewProj;     ///< World to clip space of the directional shadow map (`uShadowViewProj`).
     float mDirShadowTexelSize = 0.f; ///< Edge length of a directional shadow map texel in world units (`uDirShadowTexel`).
 
     // Lighting
-    AmbientLight mAmbLight;               ///< Ambient light.
-    DirectionalLight mDirLight;           ///< Sun.
-    std::vector<PointLight> mPointLights; ///< Regular point lights.
-    PointLight mShadowingPointLight;      ///< Shadow-casting point light.
+    AmbientLight mAmbLight = {tg::vec3(1.f)}; ///< Tint and scale of the sky light.
+    DirectionalLight mDirLight;               ///< Sun direction and illuminance tint.
+    std::vector<PointLight> mPointLights;     ///< Regular point lights.
+    PointLight mShadowingPointLight = {};     ///< Shadow-casting point light.
+
+    // Water
+    InstanceHandle mWaterHandle; ///< Water instance (drawn by `RenderWater`, not as a mesh).
+    float mWaterLevel = 0.f;     ///< Height of the water plane.
+    bool mWaterVisible = false;  ///< The water grid intersects the view frustum this frame.
+    tg::pos3 mWaterCenter;       ///< Center of the water rectangle.
+    float mWaterRadius = 0.f;    ///< Bounding sphere radius of the water rectangle (plus waves).
 
     // Gamelogic
     InstanceHandle mSelected; ///< Selected instance (outlined).
 
     // FFX
-    float mDesaturationIntensity; ///< Desaturation strength.
-    float mSepiaIntensity;        ///< Sepia strength.
-    float mVignetteIntensity;     ///< Vignette strength.
-    float mVignetteRadius;        ///< Vignette radius.
-    float mVignetteSoftness;      ///< Vignette softness.
-    tg::vec3 mVignetteColor;      ///< Vignette color.
-    float mDistFadeoffIntensity;  ///< Distance fade strength.
-    tg::vec3 mDistFadeoffColor;   ///< Distance fade color.
+    float mDesaturationIntensity = 0.f; ///< Desaturation strength.
+    float mSepiaIntensity = 0.f;        ///< Sepia strength.
+    float mVignetteIntensity = 0.f;     ///< Vignette strength.
+    float mVignetteRadius = 1.f;        ///< Vignette radius.
+    float mVignetteSoftness = 0.f;      ///< Vignette softness.
+    tg::vec3 mVignetteColor;            ///< Vignette color.
 
     // Particles
-    long int mParticleCount; ///< Number of particles to draw.
+    long int mParticleCount = 0; ///< Number of particles to draw.
 
     // Selection
     std::vector<InstanceHandle> mOutlineHandles; ///< Additionally outlined instances.
     std::vector<tg::vec4> mOutlineColors;        ///< Outline color per entry of `mOutlineHandles`.
 
-    // Paths
-private:
-    std::string texPath = "../data/textures/"; ///< Texture folder (skybox).
-
     // Shaders
 private:
-    // shaders
     glow::SharedProgram mShaderOutput;         ///< Post-processing to the screen.
-    glow::SharedProgram mShaderObject;         ///< PBR object shader. Unused.
-    glow::SharedProgram mShaderObjectSimple;   ///< Simple object shader. Unused.
     glow::SharedProgram mShaderOutlineForward; ///< Draws outlined instances.
     glow::SharedProgram mShaderOutlineResolve; ///< Composites the outlines.
 
-    // Custom Low-Poly Shader
     glow::SharedProgram mShaderPoly;       ///< Scene.
-    glow::SharedProgram mShaderBackground; ///< Skybox.
+    glow::SharedProgram mShaderBackground; ///< Sky.
     glow::SharedProgram mShaderParticle;   ///< Instanced particles.
-    glow::SharedProgram mShaderBlur;       ///< Bloom blur.
+    glow::SharedProgram mShaderWater;      ///< Water surface.
     glow::SharedProgram mShaderDepth;      ///< Point shadow cube map.
     glow::SharedProgram mShaderDepthDir;   ///< Directional shadow map.
 
+    glow::SharedProgram mShaderAtmoTransmittance; ///< Transmittance LUT.
+    glow::SharedProgram mShaderAtmoMultiScatter;  ///< Multiple scattering LUT.
+    glow::SharedProgram mShaderAtmoSkyView;       ///< Sky-view LUT.
+    glow::SharedProgram mShaderAtmoConstants;     ///< Atmosphere constants.
+
+    glow::SharedProgram mShaderEffects;   ///< Ambient occlusion and light shafts.
+    glow::SharedProgram mShaderBlur;      ///< Bilateral blur of the effects.
+    glow::SharedProgram mShaderComposite; ///< Applies the effects.
+    glow::SharedProgram mShaderBloomDown; ///< Bloom downsample.
+    glow::SharedProgram mShaderBloomUp;   ///< Bloom upsample.
+
     // Render Targets
 private:
-    // intermediate framebuffer with color and depth texture
-    glow::SharedFramebuffer mFramebufferScene;       ///< HDR scene: color, bright, picking, depth.
-    glow::SharedTextureRectangle mTargetColor;       ///< HDR scene color.
-    glow::SharedTextureRectangle mTargetBrightColor; ///< Bright parts for bloom.
-    glow::SharedTextureRectangle mTargetPicking;     ///< Instance handle per pixel.
-    glow::SharedTextureRectangle mTargetDepth;       ///< Scene depth.
+    // multisampled scene
+    int mMsaaSamples = 0;                          ///< Sample count the multisampled targets were created with.
+    glow::SharedFramebuffer mFramebufferScene;     ///< Color, ambient, picking and depth (multisampled).
+    glow::SharedTexture2DMultisample mMsColor;     ///< HDR color.
+    glow::SharedTexture2DMultisample mMsAmbient;   ///< Fogged sky light of the surfaces.
+    glow::SharedTexture2DMultisample mMsPicking;   ///< Instance handle per sample.
+    glow::SharedTexture2DMultisample mMsDepth;     ///< Depth.
+    glow::SharedFramebuffer mFramebufferMsColor;   ///< Resolve source: color only.
+    glow::SharedFramebuffer mFramebufferMsAmbient; ///< Resolve source: ambient only.
+    glow::SharedFramebuffer mFramebufferMsPicking; ///< Resolve source: picking only.
+    glow::SharedFramebuffer mFramebufferMsDepth;   ///< Resolve source: depth only.
 
-    glow::SharedFramebuffer mFramebufferOutline;             ///< Outline color + scene depth.
+    // resolved scene
+    glow::SharedTextureRectangle mTargetColor;    ///< HDR color.
+    glow::SharedTextureRectangle mTargetAmbient;  ///< Fogged sky light of the surfaces.
+    glow::SharedTextureRectangle mTargetPicking;  ///< Instance handle per pixel.
+    glow::SharedTextureRectangle mTargetDepth;    ///< Depth.
+    glow::SharedFramebuffer mFramebufferColor;    ///< Resolve target: color.
+    glow::SharedFramebuffer mFramebufferAmbient;  ///< Resolve target: ambient.
+    glow::SharedFramebuffer mFramebufferReadback; ///< Resolve target: picking (also read back for selection).
+    glow::SharedFramebuffer mFramebufferDepth;    ///< Resolve target: depth (also read back for `MouseToWorld`).
+
+    glow::SharedFramebuffer mFramebufferOutline;             ///< Outline color + resolved scene depth.
     glow::SharedTextureRectangle mTargetOutlineIntermediate; ///< Outline colors.
 
-    glow::SharedFramebuffer mFramebufferReadback; ///< Picking target only, for reading it back.
+    glow::SharedTexture2D mTargetComposite;        ///< Scene with effects applied (HDR).
+    glow::SharedFramebuffer mFramebufferComposite; ///< Composite pass.
 
-    // Two framebuffers to create bloom
-    glow::SharedFramebuffer mFramebufferPing;      ///< Bloom pass A.
-    glow::SharedTextureRectangle mTargetPingColor; ///< Bloom pass A result.
+    // half resolution
+    glow::SharedTextureRectangle mTargetEffects;     ///< Light shafts (rgb) and ambient occlusion (a).
+    glow::SharedTextureRectangle mTargetEffectsBlur; ///< Horizontally blurred effects.
+    glow::SharedFramebuffer mFramebufferEffects;     ///< Effects pass and vertical blur.
+    glow::SharedFramebuffer mFramebufferEffectsBlur; ///< Horizontal blur.
 
-    glow::SharedFramebuffer mFramebufferPong;      ///< Bloom pass B.
-    glow::SharedTextureRectangle mTargetPongColor; ///< Bloom pass B result (final bloom).
+    glow::SharedTexture2D mTargetReflection;        ///< Scene seen from the mirrored camera.
+    glow::SharedTexture2D mTargetReflectionDepth;   ///< Its depth.
+    glow::SharedFramebuffer mFramebufferReflection; ///< Reflection pass.
 
+    // bloom
+    static constexpr int kBloomLevels = 6;                               ///< Levels of the bloom chain (half resolution and smaller).
+    std::array<glow::SharedTexture2D, kBloomLevels> mBloomLevels;        ///< Bloom chain.
+    std::array<glow::SharedFramebuffer, kBloomLevels> mFramebufferBloom; ///< One per level.
+
+    // shadows
     glow::SharedFramebuffer mFramebufferPointShadow; ///< Point shadow pass.
     glow::SharedTextureCubeMap mPointShadowDepthMap; ///< Point shadow depth cube map.
     glow::SharedFramebuffer mFramebufferDirShadow;   ///< Directional shadow pass.
     glow::SharedTexture2D mDirShadowDepthMap;        ///< Directional shadow depth map.
 
-    std::vector<glow::SharedTextureRectangle> mTargets; ///< All screen-sized targets (resized together).
+    // atmosphere
+    glow::SharedTexture2D mLutTransmittance;           ///< Transmittance to the top of the atmosphere (256 x 64).
+    glow::SharedTexture2D mLutMultiScatter;            ///< Multiple scattering (32 x 32).
+    glow::SharedTexture2D mLutSkyView;                 ///< Sky radiance around the game world (192 x 108).
+    glow::SharedTexture2D mAtmoConstants;              ///< Sky light, sun color and fog light (8 x 1).
+    glow::SharedFramebuffer mFramebufferSkyView;       ///< Sky-view pass.
+    glow::SharedFramebuffer mFramebufferAtmoConstants; ///< Constants pass.
 
     // Render Resources
 private:
-    glow::SharedTextureCubeMap mTexSkybox; ///< Skybox.
-    glow::SharedVertexArray mMeshQuad;     ///< Quad for the skybox.
-
-    // meshes (as vertex array obejects)
-    glow::SharedVertexArray mVaoParticle; ///< Particle cube with instance attributes.
-    glow::SharedVertexArray mVaoCube;     ///< Test cube. Unused.
-    glow::SharedVertexArray mVaoSphere;   ///< Test sphere. Unused.
-    glow::SharedVertexArray mVaoTest;     ///< Test tree. Unused.
-
-    // textures
-    glow::SharedTexture2D mTexAlbedo; ///< Test texture. Unused.
-    glow::SharedTexture2D mTexNormal; ///< Test texture. Unused.
-    glow::SharedTexture2D mTexARM;    ///< Test texture. Unused.
-    glow::SharedTexture2D mTexTest;   ///< Test texture. Unused.
+    glow::SharedVertexArray mMeshQuad;     ///< Quad for the sky.
+    glow::SharedVertexArray mVaoParticle;  ///< Particle cube with instance attributes.
+    glow::SharedVertexArray mVaoWaterGrid; ///< Water surface grid (world positions).
 
     // Lights
     glow::SharedUniformBuffer mPointLightUBO; ///< `ubPointLights` uniform buffer.

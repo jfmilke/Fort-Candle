@@ -1,258 +1,133 @@
-uniform sampler2DRect uTexColor;
-uniform sampler2DRect uTexBright;
-uniform sampler2DRect uTexBloom;
+// Final image: bloom, exposure, tone mapping (AgX or ACES), grading, then the gameplay effects
+// (desaturation and vignette when the fire runs low), sepia and dithering
+
+uniform sampler2D uTexColor; // composited HDR scene
+uniform sampler2D uTexBloom; // largest bloom level (half resolution)
 uniform sampler2DRect uTexDepth;
-//uniform sampler2DShadow uTexShadowMap;
 
-uniform mat4 uInvView;
-uniform mat4 uInvProj;
-uniform vec3 uCamPos;
-uniform float uNear;
-uniform float uFar;
-
+uniform bool uEnableBloom;
+uniform float uBloomStrength;
+uniform float uBloomLevels;
+uniform float uExposure;
 uniform bool uEnableTonemap;
+uniform int uTonemapper;
+uniform float uSaturation;
+uniform float uContrast;
 uniform bool uEnableGamma;
 uniform bool uShowPostProcess;
 uniform bool uEnableSepia;
 uniform bool uEnableVignette;
 uniform bool uEnableDesaturate;
-uniform bool uEnableBloom;
-uniform bool uEnableDistFade;
 uniform float uDesaturationStrength;
 uniform float uSepiaStrength;
 uniform vec3 uVignetteColor;
 uniform float uVignetteStrength;
 uniform float uVignetteSoftness;
 uniform float uVignetteRadius;
-uniform vec3 uDistFadeColor;
-uniform float uDistFadeStrength;
 
-in vec2 vTexCoord;
 out vec3 fColor;
 
 const vec3 SEPIA = vec3(1.2, 1.0, 0.8);
+const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 
-uint wang_hash(uint seed)
+// AgX (Troy Sobotka), polynomial fit by Benjamin Wrensch; returns display-encoded (sRGB-like) values
+vec3 agxContrast(vec3 x)
 {
-    seed = (seed ^ 61) ^ (seed >> 16);
-    seed *= 9;
-    seed = seed ^ (seed >> 4);
-    seed *= 0x27d4eb2d;
-    seed = seed ^ (seed >> 15);
-    return seed;
+    vec3 x2 = x * x;
+    vec3 x4 = x2 * x2;
+    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
 }
 
-float wang_float(uint hash)
+vec3 agx(vec3 color, bool punchy)
 {
-    return hash / float(0x7FFFFFFF) / 2.0;
+    const mat3 inset = mat3(0.842479062253094, 0.0423282422610123, 0.0423756549057051, //
+                            0.0784335999999992, 0.878468636469772, 0.0784336,           //
+                            0.0792237451477643, 0.0791661274605434, 0.879142973793104);
+    const mat3 outset = mat3(1.19687900512017, -0.0528968517574562, -0.0529716355144438, //
+                             -0.0980208811401368, 1.15190312990417, -0.0980434501171241, //
+                             -0.0990297440797205, -0.0989611768448433, 1.15107367264116);
+    const float minEv = -12.47393;
+    const float maxEv = 4.026069;
+
+    color = inset * max(color, vec3(1e-10));
+    color = clamp(log2(color), minEv, maxEv);
+    color = (color - minEv) / (maxEv - minEv);
+    color = agxContrast(color);
+
+    if (punchy)
+    {
+        float luma = dot(color, LUMA);
+        color = pow(max(color, vec3(0.0)), vec3(1.25));
+        color = luma + 1.3 * (color - luma);
+    }
+
+    return clamp(outset * color, 0.0, 1.0);
 }
 
-vec3 dither(in vec3 color, vec2 uv, int divisor) {
-    uint seed = uint(uv.x) + uint(uv.y) * 8096;
-    float r = wang_float(wang_hash(seed * 3 + 0));
-    float g = wang_float(wang_hash(seed * 3 + 1));
-    float b = wang_float(wang_hash(seed * 3 + 2));
-    vec3 random = vec3(r, g, b);
-
-    return color + (random - .5) / divisor;
-}
-
-//
-// Some Tonemappers to play with
-//
-
-float linearDepth(float z)
-{
-    vec4 sp = vec4(vTexCoord * 2 - 1, z * 2 - 1, 1.0);
-    vec4 vp = uInvProj * sp;
-    vp /= vp.w;
-    vec4 wp = uInvView * vp;
-    return distance(uCamPos, wp.xyz) / uFar;
-}
-
-float tuneLinearDepth(float z)
-{
-    return (1/z - 1/uNear)/(1/uFar - 1/uNear);
-}
-
-vec3 uc2_transform(in vec3 x)
-{
-    float A = 0.15;
-    float B = 0.50;
-    float C = 0.10;
-    float D = 0.20;
-    float E = 0.02;
-    float F = 0.30;
-
-    return ((x*(A*x+C*B)+D*E)/(x*(A*x+B)+D*F))-E/F;
-}
-
-//
-// Uncharted 2 Tonemapper
-
-vec3 tonemap_uc2(in vec3 color)
-{
-    float W = 11.2;
-
-    color *= 2;  // Hardcoded Exposure Adjustment
-
-    float exposure_bias = 2.0f;
-    vec3 curr = uc2_transform(exposure_bias*color);
-
-    vec3 white_scale = vec3(1,1,1)/uc2_transform(vec3(W,W,W));
-    vec3 ccolor = curr*white_scale;
-
-    return ccolor;
-}
-
-//
-// Filmic tonemapper
-
-vec3 tonemap_filmic(in vec3 color)
-{
-    color = max(vec3(0,0,0), color - 0.004f);
-    color = (color * (6.2f * color + 0.5f)) / (color * (6.2f * color + 1.7f)+ 0.06f);
-
-    return color;
-}
-
-//
-// Metal Gear Solid V tonemapper
-
-vec3 tonemap_mgsv(in vec3 color)
-{
-    float A = 0.6;
-    float B = 0.45333;
-    vec3 mapped = min(vec3(1,1,1), A + B - ( (B * B) / (color - A + B) ));
-    vec3 condition = vec3(color.r > A, color.g > A, color.b > A);
-
-    return mapped * condition + color * (1 - condition);
-}
-
-
-// accurate linear to sRGB conversion (often simplified to pow(x, 1/2.2))
+// accurate linear to sRGB conversion
 vec3 applySRGBCurve(vec3 x)
 {
-    // accurate linear to sRGB conversion (often simplified to pow(x, 1/2.2))
-    return mix(
-        vec3(1.055) * pow(x, vec3(1.0/2.4)) - vec3(0.055), 
-        x * vec3(12.92), 
-        lessThan(x, vec3(0.0031308))
-    );
+    x = clamp(x, 0.0, 1.0);
+    return mix(vec3(1.055) * pow(x, vec3(1.0 / 2.4)) - vec3(0.055), x * vec3(12.92), lessThan(x, vec3(0.0031308)));
 }
 
-vec3 desaturate(vec3 color, float strength)
+// ACES filmic fit (Narkowicz 2015)
+vec3 aces(vec3 x)
 {
-    float lum = dot(color, vec3(0.3, 0.59, 0.11));
-
-    return mix(color, vec3(lum), strength);
+    x *= 0.6;
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
 
 vec3 vignette(vec3 color, vec3 vignetteColor, float radius, float softness, vec2 size, float alpha)
 {
     vec2 cDist = gl_FragCoord.xy / size - vec2(0.5); // Distance to center
-    float len = length(cDist);
-    float vignette = smoothstep(radius, radius - softness, len);
-    return color = mix(color, color * vignette + (1.0 -  vignette) * vignetteColor, alpha);
+    float vignette = smoothstep(radius, radius - softness, length(cDist));
+    return mix(color, color * vignette + (1.0 - vignette) * vignetteColor, alpha);
 }
 
-vec3 sepia(vec3 color, float strength)
-{
-    float lum = dot(color, vec3(0.3, 0.59, 0.11));
-    return mix(color, vec3(lum) * SEPIA, strength);
-}
-
-vec3 distfade(vec3 color, float depth, vec3 fadeColor, float fadeStrength)
-{
-    return mix(color, fadeColor, min(linearDepth(depth) * fadeStrength, 1.0));
-}
-
-float lookup(vec2 coord, float dx, float dy)
-{
-    vec2 uv = coord + vec2(dx, dy);
-    vec3 c = texture(uTexColor, uv).rgb;
-	
-	// return as luma
-    return 0.2126*c.r + 0.7152*c.g + 0.0722*c.b;
-}
+float interleavedGradientNoise(vec2 pixel) { return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715)))); }
 
 void main()
-{    
-    vec4 n[9];
-    vec2 size = textureSize(uTexColor);
-    vec2 coord = gl_FragCoord.xy;
+{
+    vec2 size = vec2(textureSize(uTexColor, 0));
+    vec2 uv = gl_FragCoord.xy / size;
 
-    // sample scene HDR color and depth
-    vec3 color = texture(uTexColor, gl_FragCoord.xy).rgb;
-    vec3 bright = texture(uTexBright, gl_FragCoord.xy).rgb;
-    vec3 bloom = max(texture(uTexBloom, gl_FragCoord.xy).rgb, 0.0);
-    float depth = texture(uTexDepth, gl_FragCoord.xy).x;
+    vec3 color = texture(uTexColor, uv).rgb;
+    if (uEnableBloom)
+        color = mix(color, texture(uTexBloom, uv).rgb / uBloomLevels, uBloomStrength);
 
-    color += bloom;
+    color *= exp2(uExposure);
 
-    // tonemap
     if (uEnableTonemap)
     {
-        color = tonemap_uc2(color);
+        if (uTonemapper == 2)
+            color = applySRGBCurve(aces(color));
+        else
+            color = agx(color, uTonemapper == 1);
     }
-    
-    
-    // conversion to sRGB
-    if (uEnableGamma)
-    {
+    else if (uEnableGamma)
         color = applySRGBCurve(color);
-    }
+
+    // grading in display space
+    color = (color - 0.5) * uContrast + 0.5;
+    color = mix(vec3(dot(color, LUMA)), color, uSaturation);
+    color = clamp(color, 0.0, 1.0);
 
     // debug effect: invert the foreground (uShowPostProcess is never enabled by the game)
-    if (uShowPostProcess && depth < 1)
-    {
-        color = 1 - color; // invert color for foreground if true
-    }
+    if (uShowPostProcess && texture(uTexDepth, gl_FragCoord.xy).x < 1.0)
+        color = 1.0 - color;
 
-    // Desaturate colors
     if (uEnableDesaturate)
-        color = desaturate(color, uDesaturationStrength);
+        color = mix(color, vec3(dot(color, LUMA)), uDesaturationStrength);
 
-    // Create sepia effect
     if (uEnableSepia)
-        color = sepia(color, uSepiaStrength);
+        color = mix(color, vec3(dot(color, LUMA)) * SEPIA, uSepiaStrength);
 
-    // Create vignette effect
     if (uEnableVignette)
         color = vignette(color, uVignetteColor, uVignetteRadius, uVignetteSoftness, size, uVignetteStrength);
 
-    color = dither(color, gl_FragCoord.xy, 100); // Divisor is originally 255, but this looks much better (on an 8bit screen)
-    
-    if (uEnableDistFade)
-        color = distfade(color, depth, uDistFadeColor, uDistFadeStrength);
-
-        // simple sobel edge detection
-    vec2 p = gl_FragCoord.xy;
-    float gx = 0.0;
-    gx += -1.0 * lookup(p, -1.0, -1.0);
-    gx += -2.0 * lookup(p, -1.0,  0.0);
-    gx += -1.0 * lookup(p, -1.0,  1.0);
-    gx +=  1.0 * lookup(p,  1.0, -1.0);
-    gx +=  2.0 * lookup(p,  1.0,  0.0);
-    gx +=  1.0 * lookup(p,  1.0,  1.0);
-    
-    float gy = 0.0;
-    gy += -1.0 * lookup(p, -1.0, -1.0);
-    gy += -2.0 * lookup(p,  0.0, -1.0);
-   	gy += -1.0 * lookup(p,  1.0, -1.0);
-    gy +=  1.0 * lookup(p, -1.0,  1.0);
-    gy +=  2.0 * lookup(p,  0.0,  1.0);
-    gy +=  1.0 * lookup(p,  1.0,  1.0);
-    
-    float g = sqrt(gx*gx + gy*gy) * 0.2;
-    float g2 = g / 2.0;
-
-    g = max(mix(g, 0.0, linearDepth(depth) * 3.0), 0.0);
-    
-    color -= vec3(g, g, g); 
+    // dither against banding in the sky gradients
+    color += (interleavedGradientNoise(gl_FragCoord.xy) - 0.5) / 255.0;
 
     fColor = color;
-    //float depthValue = texture(uTexShadowMap, gl_FragCoord.xy).r;
-    //fColor = vec3(tuneLinearDepth(linearDepth(depth)));
-    //fColor = vec3(linearDepth(depth));
 }

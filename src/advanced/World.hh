@@ -67,7 +67,7 @@ struct Instance
     /**
      * Additional meshes drawn with this instance; each `AuxiliaryModel::xform` is relative to `xform` (not to each other).
      *
-     * Unused: nothing adds models, and `RenderSystem::RenderAuxiliary` would log a message for each one.
+     * Unused: nothing adds models, and the `RenderSystem` does not draw them.
      */
     std::vector<AuxiliaryModel> auxModels;
 
