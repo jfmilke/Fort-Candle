@@ -959,6 +959,7 @@ void gamedev::RenderSystem::RenderComposite()
     shader["uTexColor"] = mTargetColor;
     shader["uTexAmbient"] = mTargetAmbient;
     shader["uTexDepth"] = mTargetDepth;
+    shader["uTexDepthSamples"] = mMsDepth;
     shader["uTexEffects"] = mTargetEffects;
     shader["uDepthParams"] = tg::vec2(mProj[3][2], mProj[2][2]);
     shader["uAO"] = mSettings.ambientOcclusion && mEnableAmbLight;

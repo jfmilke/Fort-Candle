@@ -268,7 +268,7 @@ private:
     /// Ambient occlusion and light shafts at half resolution, then blurred.
     void RenderHalfResEffects();
 
-    /// Applies the half-resolution effects to the scene (into the composite target).
+    /// Applies the half-resolution effects, averaged over the MSAA samples like the colors, to the scene (into the composite target).
     void RenderComposite();
 
     /// Downsamples and upsamples the composited scene into the bloom chain.
